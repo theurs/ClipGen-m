@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -299,6 +300,7 @@ type Config struct {
 	SystemPrompt    string   `yaml:"system_prompt"`
 	AppToggleHotkey string   `yaml:"app_toggle_hotkey"`
 	SaveScreenshots bool     `yaml:"save_screenshots,omitempty"`
+	LogLayoutSwitch bool     `yaml:"log_layout_switch,omitempty"`
 	Actions         []Action `yaml:"actions"`
 }
 
@@ -333,6 +335,13 @@ var (
 	hotkeyMutex   sync.Mutex
 	activeHotkeys []HotkeyControl
 	actionChan    = make(chan Action, 10)
+
+	layoutSwitchMutex       sync.Mutex
+	suppressScreenshotCount atomic.Int32
+	logLayoutSwitchEnabled  atomic.Bool
+	layoutLogMutex          sync.Mutex
+	lastLayoutSwitchTime    time.Time
+	lastLayoutSwitchOut     string
 )
 
 // ==========================================================
@@ -342,6 +351,7 @@ var (
 func main() {
 	setupLogging()
 	defer logFile.Close()
+	setupCrashOutput()
 
 	log.Println("=== ClipGen-m Запущен ===")
 
@@ -407,6 +417,28 @@ func setupLogging() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile) // Add more detailed logging
 }
 
+func setupCrashOutput() {
+	configDir, _ := os.UserConfigDir()
+	appDir := filepath.Join(configDir, "clipgen-m")
+	os.MkdirAll(appDir, 0755)
+	crashPath := filepath.Join(appDir, "clipgen_crash.log")
+	f, err := os.OpenFile(crashPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+	if err != nil {
+		log.Printf("WARNING: не удалось открыть clipgen_crash.log: %v", err)
+		return
+	}
+	if err := debug.SetCrashOutput(f, debug.CrashOptions{}); err != nil {
+		log.Printf("WARNING: не удалось включить SetCrashOutput: %v", err)
+	}
+	f.Close()
+}
+
+func recoverAndLog(where string) {
+	if r := recover(); r != nil {
+		log.Printf("PANIC in %s: %v\n%s", where, r, debug.Stack())
+	}
+}
+
 func openLogFile() {
 	configDir, _ := os.UserConfigDir()
 	logPath := filepath.Join(configDir, "clipgen-m", "clipgen.log")
@@ -446,6 +478,7 @@ func actionProcessor() {
 }
 
 func handleAction(action Action) {
+	defer recoverAndLog("handleAction:" + action.InputType)
 	log.Printf("Запуск действия: %s [%s]", action.Name, action.InputType)
 
 	// Переключение раскладки использует собственный быстрый цикл без иконки ожидания.
@@ -726,6 +759,17 @@ func convertRune(r rune, hasCyrillic, hasLatin bool) rune {
  * поэтому исходное содержимое буфера пользователя остается прежним.
  */
 func handleLayoutSwitch(action Action) {
+	defer recoverAndLog("handleLayoutSwitch")
+
+	if !layoutSwitchMutex.TryLock() {
+		log.Println("layout_switch уже выполняется — повторное нажатие пропущено.")
+		return
+	}
+	defer layoutSwitchMutex.Unlock()
+
+	suppressScreenshotCount.Add(1)
+	defer suppressScreenshotCount.Add(-1)
+
 	// Сохраняем буфер обмена до копирования выделения (Ctrl+C перезапишет его).
 	snapshot, snapErr := captureClipboardSnapshot()
 	clipboardSaved := snapErr == nil
@@ -736,15 +780,18 @@ func handleLayoutSwitch(action Action) {
 	// Восстанавливаем буфер обмена при любом исходе обработки.
 	pasted := false
 	defer func() {
+		log.Printf("layout_switch: восстановление буфера (saved=%t, pasted=%t)...", clipboardSaved, pasted)
 		restoreClipboardAfterPaste(snapshot, clipboardSaved, pasted)
+		log.Println("layout_switch: завершено.")
 	}()
 
+	log.Println("layout_switch: вызов handleLayoutSwitchAction...")
 	resultText, err := handleLayoutSwitchAction()
 	if err != nil {
+		log.Printf("ERROR: %v", err)
 		zenity.Error(fmt.Sprintf("Ошибка выполнения:\n%v", err),
 			zenity.Title("ClipGen Error"),
 			zenity.Icon(zenity.ErrorIcon))
-		log.Printf("ERROR: %v", err)
 		return
 	}
 
@@ -776,7 +823,42 @@ func handleLayoutSwitchAction() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return switchLayout(selectedText), nil
+	log.Printf("layout_switch: switchLayout (%d байт)...", len(selectedText))
+	converted := switchLayout(selectedText)
+	log.Printf("layout_switch: switchLayout готово (%d байт).", len(converted))
+	logLayoutSwitchResult(selectedText, converted)
+	return converted, nil
+}
+
+func logLayoutSwitchResult(input, output string) {
+	if !logLayoutSwitchEnabled.Load() {
+		return
+	}
+
+	layoutLogMutex.Lock()
+	defer layoutLogMutex.Unlock()
+
+	now := time.Now()
+	tag := ""
+	if !lastLayoutSwitchTime.IsZero() && now.Sub(lastLayoutSwitchTime) <= 3*time.Second && input == lastLayoutSwitchOut {
+		tag = " [UNDO?]"
+	}
+	lastLayoutSwitchTime = now
+	lastLayoutSwitchOut = output
+
+	configDir, _ := os.UserConfigDir()
+	appDir := filepath.Join(configDir, "clipgen-m")
+	os.MkdirAll(appDir, 0755)
+	logPath := filepath.Join(appDir, "layout_switch.log")
+
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+	if err != nil {
+		log.Printf("WARNING: не удалось открыть layout_switch.log: %v", err)
+		return
+	}
+	defer f.Close()
+
+	fmt.Fprintf(f, "[%s]%s %q -> %q\n", now.Format("2006/01/02 15:04:05"), tag, input, output)
 }
 
 // ==========================================================
@@ -1004,11 +1086,12 @@ func getClipboardImageViaAPI() ([]byte, error) {
 	}
 	defer globalUnlock.Call(hMem)
 	memSize, _, _ := globalSize.Call(hMem)
-	dibData := make([]byte, memSize)
-	if memSize > 0 {
-		// Используем прямой системный вызов для копирования памяти, чтобы избежать предупреждений unsafeptr
-		memMove.Call(uintptr(unsafe.Pointer(&dibData[0])), pData, memSize)
+	if memSize < 4 {
+		return nil, fmt.Errorf("слишком маленький размер CF_DIB: %d", memSize)
 	}
+	dibData := make([]byte, memSize)
+	// Используем прямой системный вызов для копирования памяти, чтобы избежать предупреждений unsafeptr
+	memMove.Call(uintptr(unsafe.Pointer(&dibData[0])), pData, memSize)
 	infoHeaderSize := binary.LittleEndian.Uint32(dibData[0:4])
 	header := BITMAPFILEHEADER{
 		BfType:    0x4D42,
@@ -1056,7 +1139,9 @@ func getClipboardFiles() ([]string, error) {
  * ошибка, чтобы случайно не затереть выделение устаревшим содержимым.
  */
 func copySelection(allowFallback bool) (string, error) {
+	log.Printf("copySelection: старт (allowFallback=%t)", allowFallback)
 	originalContent := clipboard.Read(clipboard.FmtText)
+	log.Printf("copySelection: исходный буфер (%d байт), эмуляция Ctrl+C", len(originalContent))
 	kb, err := keybd_event.NewKeyBonding()
 	if err != nil {
 		return "", err
@@ -1070,12 +1155,14 @@ func copySelection(allowFallback bool) (string, error) {
 	for time.Since(startTime) < copySelectionTimeout {
 		newContent := clipboard.Read(clipboard.FmtText)
 		if len(newContent) > 0 && !bytes.Equal(newContent, originalContent) {
+			log.Printf("copySelection: получено выделение (%d байт)", len(newContent))
 			return string(newContent), nil
 		}
 		time.Sleep(copySelectionPollStep)
 	}
 
 	if allowFallback && len(originalContent) > 0 {
+		log.Printf("copySelection: таймаут, fallback (%d байт)", len(originalContent))
 		return string(originalContent), nil
 	}
 	return "", fmt.Errorf("буфер обмена не изменился (выделение не скопировано)")
@@ -1131,6 +1218,7 @@ func setupTray() {
 
 	mToggle := systray.AddMenuItemCheckbox("Активен", "Включить/Выключить обработку клавиш", true)
 	mSaveScreenshots := systray.AddMenuItemCheckbox("Сохранять скриншоты", "Автоматически сохранять скриншоты в Загрузки", config.SaveScreenshots)
+	mLogLayout := systray.AddMenuItemCheckbox("Логировать раскладку", "Записывать переключения в layout_switch.log", config.LogLayoutSwitch)
 
 	systray.AddSeparator()
 	mConfig := systray.AddMenuItem("Настройки (main)", "Редактировать config.yaml")
@@ -1141,6 +1229,7 @@ func setupTray() {
 
 	systray.AddSeparator()
 	mLog := systray.AddMenuItem("ClipGen Log", "Посмотреть ошибки программы")
+	mLayoutLog := systray.AddMenuItem("Layout Log", "Просмотр layout_switch.log")
 	mGeminillmLog := systray.AddMenuItem("Gemini Log", "Просмотр gemini_err.log")
 	mGroqllmLog := systray.AddMenuItem("Groq Log", "Просмотр groq_err.log")
 	mOpenAILog := systray.AddMenuItem("OpenAI Log", "Просмотр openai_err.log")
@@ -1180,8 +1269,23 @@ func setupTray() {
 				}
 				autoSaveScreenshots.Store(enabled)
 				config.SaveScreenshots = enabled
-				if err := saveScreenshotSetting(enabled); err != nil {
+				if err := saveBoolConfigSetting("save_screenshots", enabled); err != nil {
 					log.Printf("WARNING: не удалось сохранить настройку скриншотов: %v", err)
+				}
+			// Обработка клика по галочке "Логировать раскладку"
+			case <-mLogLayout.ClickedCh:
+				enabled := !mLogLayout.Checked()
+				if enabled {
+					mLogLayout.Check()
+					log.Println("Логирование раскладки включено.")
+				} else {
+					mLogLayout.Uncheck()
+					log.Println("Логирование раскладки выключено.")
+				}
+				logLayoutSwitchEnabled.Store(enabled)
+				config.LogLayoutSwitch = enabled
+				if err := saveBoolConfigSetting("log_layout_switch", enabled); err != nil {
+					log.Printf("WARNING: не удалось сохранить настройку логирования раскладки: %v", err)
 				}
 			// Обработка хоткея включения/выключения
 			case <-toggleHotkeyCh:
@@ -1214,6 +1318,8 @@ func setupTray() {
 				openFileInConfigDir("groq_err.log")
 			case <-mOpenAILog.ClickedCh:
 				openFileInConfigDir("openai_err.log")
+			case <-mLayoutLog.ClickedCh:
+				openFileInConfigDir("layout_switch.log")
 			case <-mLog.ClickedCh:
 				openLogFile()
 
@@ -1341,10 +1447,11 @@ actions:
 		return err
 	}
 	autoSaveScreenshots.Store(config.SaveScreenshots)
+	logLayoutSwitchEnabled.Store(config.LogLayoutSwitch)
 	return nil
 }
 
-func saveScreenshotSetting(enabled bool) error {
+func saveBoolConfigSetting(key string, enabled bool) error {
 	path, err := getConfigPath()
 	if err != nil {
 		return err
@@ -1370,7 +1477,7 @@ func saveScreenshotSetting(enabled bool) error {
 	root := doc.Content[0]
 	updated := false
 	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Value == "save_screenshots" {
+		if root.Content[i].Value == key {
 			root.Content[i+1].Kind = yaml.ScalarNode
 			root.Content[i+1].Tag = "!!bool"
 			root.Content[i+1].Value = valStr
@@ -1380,7 +1487,7 @@ func saveScreenshotSetting(enabled bool) error {
 	}
 	if !updated {
 		root.Content = append(root.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "save_screenshots"},
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
 			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: valStr},
 		)
 	}
@@ -1623,6 +1730,7 @@ func startScreenshotWatcher() {
 }
 
 func screenshotWorker() {
+	defer recoverAndLog("screenshotWorker")
 	for range screenshotEventCh {
 		handleClipboardScreenshot()
 	}
@@ -1722,6 +1830,9 @@ func getProcessExeName(pid uint32) string {
 
 func handleClipboardScreenshot() {
 	if !autoSaveScreenshots.Load() {
+		return
+	}
+	if suppressScreenshotCount.Load() > 0 {
 		return
 	}
 	if !isClipboardScreenshot() {
